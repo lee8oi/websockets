@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -50,11 +53,12 @@ const controlWriteTimeout = 10 * time.Second
 // frames, so Ping, WriteMessage and Close may be called from any
 // goroutine.
 type Conn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	maxRead  int64 // inbound cap: readFrame + fragment reassembly
-	maxWrite int64 // outbound cap: WriteMessage
-	client   bool  // true when operating as client: writes masked, reads unmasked
+	conn        net.Conn
+	br          *bufio.Reader
+	maxRead     int64  // inbound cap: readFrame + fragment reassembly
+	maxWrite    int64  // outbound cap: WriteMessage
+	client      bool   // true when operating as client: writes masked, reads unmasked
+	subprotocol string // subprotocol agreed in the opening handshake, "" if none
 
 	// idleRefresh, when non-zero, is added to the current time to
 	// extend the read deadline whenever a ping or pong control frame is
@@ -87,6 +91,10 @@ func (c *Conn) LocalAddr() net.Addr { return c.conn.LocalAddr() }
 
 // RemoteAddr returns the remote network address.
 func (c *Conn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+
+// Subprotocol returns the subprotocol agreed during the opening
+// handshake (RFC 6455 §1.9), or "" when none was negotiated.
+func (c *Conn) Subprotocol() string { return c.subprotocol }
 
 // SetReadDeadline sets the deadline for future Read calls and any
 // currently-blocked Read.
@@ -145,11 +153,21 @@ func (c *Conn) ReadMessage() (MessageType, []byte, error) {
 				if !validCloseCode(code) {
 					return 0, nil, c.protocolViolation("invalid close code")
 				}
+				if !utf8.Valid(payload[2:]) {
+					return 0, nil, c.payloadViolation("close reason is not valid UTF-8")
+				}
 			}
-			// Echo the close frame, then tear down the TCP connection.
+			// Echo the peer's code on the wire; a status-less
+			// close is answered with 1000 (RFC 6455 §7.4 — the
+			// 1005 placeholder must never be sent) while
+			// CloseError keeps 1005 for the caller.
+			echo := code
+			if echo == 1005 {
+				echo = 1000
+			}
 			_ = c.closeOnce(func() ([]byte, error) {
 				body := make([]byte, 2)
-				binary.BigEndian.PutUint16(body, code)
+				binary.BigEndian.PutUint16(body, echo)
 				return c.controlFrameFor(opClose, body), nil
 			})
 			c.conn.Close()
@@ -163,6 +181,12 @@ func (c *Conn) ReadMessage() (MessageType, []byte, error) {
 				return 0, nil, c.protocolViolation("message exceeds maximum size")
 			}
 			if final {
+				// UTF-8 validation runs after reassembly
+				// (RFC 6455 §5.6): fragments may split a
+				// multi-byte rune; binary is never checked.
+				if pendingType == TextMessage && !utf8.Valid(pending) {
+					return 0, nil, c.payloadViolation("invalid UTF-8 in text message")
+				}
 				return pendingType, pending, nil
 			}
 		case opText, opBinary:
@@ -175,6 +199,9 @@ func (c *Conn) ReadMessage() (MessageType, []byte, error) {
 				return 0, nil, c.protocolViolation("message exceeds maximum size")
 			}
 			if final {
+				if pendingType == TextMessage && !utf8.Valid(pending) {
+					return 0, nil, c.payloadViolation("invalid UTF-8 in text message")
+				}
 				return pendingType, pending, nil
 			}
 		default:
@@ -307,14 +334,56 @@ func (c *Conn) refreshIdle() {
 
 // CloseWithCode performs the closing handshake: sends a close frame
 // with the given status code, then closes the underlying connection.
+// It delegates to CloseWithReason with an empty reason — a code
+// outside the allowed set (1000-1003, 1007-1014, 3000-4999) returns
+// an error and sends nothing.
 func (c *Conn) CloseWithCode(code uint16) error {
+	return c.CloseWithReason(code, "")
+}
+
+// CloseWithReason performs the closing handshake with a status code
+// and optional reason text. The code must be in the allowed set
+// (1000-1003, 1007-1014, 3000-4999) and the reason must be valid
+// UTF-8 (RFC 6455 §5.5.1/§7.4); otherwise an error is returned and
+// NOTHING is sent — the connection stays open and unmarked.
+//
+// A reason longer than 123 bytes is truncated at a UTF-8 rune
+// boundary (never mid-character): the close payload is the 2-byte
+// code plus at most 123 bytes (125-byte control-frame cap).
+//
+// On success the close frame is sent via the one-shot close path
+// and the underlying connection is closed, same as CloseWithCode.
+func (c *Conn) CloseWithReason(code uint16, reason string) error {
+	if !validCloseCode(code) {
+		return fmt.Errorf("websockets: close: invalid close code %d", code)
+	}
+	if !utf8.ValidString(reason) {
+		return errors.New("websockets: close: reason is not valid UTF-8")
+	}
+	reason = truncateReason(reason, maxControlPayload-2)
 	err := c.closeOnce(func() ([]byte, error) {
-		body := make([]byte, 2)
+		body := make([]byte, 2, 2+len(reason))
 		binary.BigEndian.PutUint16(body, code)
+		body = append(body, reason...)
 		return c.controlFrameFor(opClose, body), nil
 	})
 	c.conn.Close()
 	return err
+}
+
+// truncateReason shortens s to at most max bytes, cutting only at a
+// UTF-8 rune boundary (s must already be valid UTF-8).
+func truncateReason(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	n := max
+	// s[n] may be a continuation byte when byte max falls
+	// mid-rune; walk back to the rune start.
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // Close closes the connection without a close frame.
@@ -398,13 +467,17 @@ func isControl(opcode byte) bool {
 }
 
 // validCloseCode reports whether code may appear in a close frame
-// (RFC 6455 §7.4.1 / RFC 8311 §2).
+// (RFC 6455 §7.4.1 / RFC 8311 §2): 1000-1003, 1007-1014, and
+// 3000-4999. 1004/1005/1006/1015 are reserved / never-on-the-wire;
+// 1016-2999 is reserved for future use.
 func validCloseCode(code uint16) bool {
-	switch code {
-	case 1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011:
+	switch {
+	case code >= 1000 && code <= 1003:
+		return true
+	case code >= 1007 && code <= 1014:
+		return true
+	case code >= 3000 && code <= 4999:
 		return true
 	}
-	// 1004, 1005, 1006, 1015 are reserved / never-on-the-wire codes;
-	// 3000-4999 are registered/private ranges.
-	return code >= 3000 && code <= 4999
+	return false
 }

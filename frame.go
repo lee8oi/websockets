@@ -106,10 +106,35 @@ func (c *Conn) protocolViolation(msg string) error {
 	_ = c.closeOnce(func() ([]byte, error) {
 		body := make([]byte, 2)
 		binary.BigEndian.PutUint16(body, 1002)
-		return controlFrame(opClose, body), nil
+		return c.controlFrameFor(opClose, body), nil
 	})
 	_ = c.conn.Close()
 	return ProtocolError{msg: msg}
+}
+
+// PayloadError describes invalid payload data detected by this side
+// (e.g. a TEXT message that is not valid UTF-8, or a close reason
+// that is not valid UTF-8); the connection is closed with status
+// 1007 (invalid payload data) when one is returned. Distinguish it
+// from ProtocolError with errors.As:
+//
+//	var pe websockets.PayloadError
+//	if errors.As(err, &pe) { ... }
+type PayloadError struct{ msg string }
+
+func (e PayloadError) Error() string { return "websockets: invalid payload: " + e.msg }
+
+// payloadViolation tears down the connection with a 1007 close after
+// returning the error to the caller. The close frame is built via
+// controlFrameFor so client-mode conns mask it (RFC 6455 §5.3).
+func (c *Conn) payloadViolation(msg string) error {
+	_ = c.closeOnce(func() ([]byte, error) {
+		body := make([]byte, 2)
+		binary.BigEndian.PutUint16(body, 1007)
+		return c.controlFrameFor(opClose, body), nil
+	})
+	_ = c.conn.Close()
+	return PayloadError{msg: msg}
 }
 
 // OpcodeString returns a human-readable name for debugging use.

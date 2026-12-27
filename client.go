@@ -13,12 +13,35 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // ErrScheme reports an unsupported URL scheme.
 var ErrScheme = errors.New("websockets: URL scheme must be ws or wss")
+
+// Origin sets the Origin request header sent by the dial paths
+// (ClientDial, ClientDialTLS, ClientHandshake) when non-empty; an
+// empty string emits no header. The value is otherwise passed
+// through verbatim — no URL parsing (it is client-controlled data).
+//
+// The value is validated AT CONSTRUCTION: it must not contain CR,
+// LF, TAB or any other control character (byte < 0x20 or 0x7f) — a
+// line break would slip extra headers into the request — and an
+// invalid value panics naming the offending value.
+//
+// On Upgrade this is a documented no-op: Origin is a request header
+// the SERVER checks (AllowOrigins / CheckOrigin), not one the
+// server sets.
+func Origin(origin string) Option {
+	for i := 0; i < len(origin); i++ {
+		if b := origin[i]; b < 0x20 || b == 0x7f {
+			panic("websockets: Origin: invalid origin value " + strconv.Quote(origin))
+		}
+	}
+	return func(c *upgradeConfig) { c.origin = origin }
+}
 
 // ClientDial connects to rawURL (ws://host/path) and performs the
 // opening handshake, returning the resulting connection. The
@@ -27,7 +50,11 @@ var ErrScheme = errors.New("websockets: URL scheme must be ws or wss")
 //
 // ClientDial is plaintext-only (it targets local plain-HTTP testing);
 // for wss:// (or https://) URLs use ClientDialTLS.
-func ClientDial(rawURL string, timeout time.Duration) (*Conn, error) {
+//
+// opts share the package Option type with Upgrade: Subprotocols
+// offers the list to the server, while server-only options
+// (RequireSubprotocol) are documented no-ops on this path.
+func ClientDial(rawURL string, timeout time.Duration, opts ...Option) (*Conn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
@@ -51,7 +78,7 @@ func ClientDial(rawURL string, timeout time.Duration) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ClientHandshake(nc, u)
+	return ClientHandshake(nc, u, opts...)
 }
 
 // ClientDialTLS connects to rawURL (wss://host/path or https://host/path)
@@ -61,7 +88,9 @@ func ClientDial(rawURL string, timeout time.Duration) (*Conn, error) {
 //
 // When cfg is nil a default *tls.Config is used; when cfg.ServerName is
 // empty it defaults to the URL's host so virtual-host routing works.
-func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config) (*Conn, error) {
+//
+// opts behave as in ClientDial (server-only options are no-ops).
+func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config, opts ...Option) (*Conn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
@@ -87,7 +116,7 @@ func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config) (*Conn
 		c2.ServerName = hostnameOnly(u.Host)
 		cfg = c2
 	}
-	return ClientHandshake(tls.Client(nc, cfg), u)
+	return ClientHandshake(tls.Client(nc, cfg), u, opts...)
 }
 
 // hostnameOnly strips the port from a host:port authority.
@@ -101,7 +130,19 @@ func hostnameOnly(authority string) string {
 // ClientHandshake performs the client opening handshake over an
 // established connection for the given URL's request path (query
 // string included; a path-less URL defaults to "/").
-func ClientHandshake(nc net.Conn, u *url.URL) (*Conn, error) {
+//
+// opts share the package Option type with Upgrade: Subprotocols
+// offers the list and validates the server's echo against it;
+// server-only options (RequireSubprotocol) are documented no-ops.
+func ClientHandshake(nc net.Conn, u *url.URL, opts ...Option) (*Conn, error) {
+	// Client conns keep the 1 MiB default in BOTH directions: the
+	// security boundary is the SERVER's read cap (sweep B11) — our
+	// client must still tolerate a full-size server frame and be
+	// able to drive an oversized frame at the server for tests.
+	cfg := upgradeConfig{maxRead: defaultMaxMessage, maxWrite: defaultMaxMessage}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	path := u.RequestURI()
 	if path == "" {
 		path = "/"
@@ -117,7 +158,14 @@ func ClientHandshake(nc net.Conn, u *url.URL) (*Conn, error) {
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: " + key + "\r\n" +
-		"Sec-WebSocket-Version: 13\r\n\r\n"
+		"Sec-WebSocket-Version: 13\r\n"
+	if len(cfg.subprotocols) > 0 {
+		req += "Sec-WebSocket-Protocol: " + strings.Join(cfg.subprotocols, ", ") + "\r\n"
+	}
+	if cfg.origin != "" {
+		req += "Origin: " + cfg.origin + "\r\n"
+	}
+	req += "\r\n"
 	if _, err := nc.Write([]byte(req)); err != nil {
 		nc.Close()
 		return nil, err
@@ -134,6 +182,7 @@ func ClientHandshake(nc net.Conn, u *url.URL) (*Conn, error) {
 		return nil, HandshakeError{"unexpected response: " + strings.TrimSpace(line)}
 	}
 	var accept, connection string
+	var subproto []string
 	for {
 		line, err = readHTTPHeaderLine(br)
 		if err != nil {
@@ -149,6 +198,8 @@ func ClientHandshake(nc net.Conn, u *url.URL) (*Conn, error) {
 			accept = strings.TrimSpace(line[len("Sec-WebSocket-Accept:"):])
 		case strings.HasPrefix(lower, "connection:"):
 			connection = strings.TrimSpace(line[len("Connection:"):])
+		case strings.HasPrefix(lower, "sec-websocket-protocol:"):
+			subproto = append(subproto, strings.TrimSpace(line[len("Sec-WebSocket-Protocol:"):]))
 		}
 	}
 	if !tokenList(connection, "upgrade") {
@@ -159,12 +210,37 @@ func ClientHandshake(nc net.Conn, u *url.URL) (*Conn, error) {
 		nc.Close()
 		return nil, HandshakeError{"Sec-WebSocket-Accept mismatch"}
 	}
-	// Client conns keep the 1 MiB default in BOTH directions: the
-	// security boundary is the SERVER's read cap (sweep B11) — our
-	// client must still tolerate a full-size server frame and be
-	// able to drive an oversized frame at the server for tests.
-	c := newConn(nc, br, defaultMaxMessage, defaultMaxMessage)
+	// Subprotocol echo validation (RFC 6455 §4.2.2): the echo must
+	// be EXACTLY ONE token and it must have been offered. An ABSENT
+	// header is fine — the dial succeeds with Subprotocol()=="".
+	sub := ""
+	switch {
+	case len(subproto) == 0:
+	case len(subproto) > 1:
+		nc.Close()
+		return nil, HandshakeError{"multiple Sec-WebSocket-Protocol headers in response"}
+	default:
+		tok := subproto[0]
+		if strings.Contains(tok, ",") {
+			nc.Close()
+			return nil, HandshakeError{"multiple subprotocols echoed: " + tok}
+		}
+		offered := false
+		for _, o := range cfg.subprotocols {
+			if o == tok {
+				offered = true
+				break
+			}
+		}
+		if !offered {
+			nc.Close()
+			return nil, HandshakeError{"subprotocol not offered: " + tok}
+		}
+		sub = tok
+	}
+	c := newConn(nc, br, cfg.maxRead, cfg.maxWrite)
 	c.client = true
+	c.subprotocol = sub
 	return c, nil
 }
 
