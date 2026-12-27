@@ -3,9 +3,7 @@
 A hand-rolled RFC 6455 (WebSocket Protocol) implementation using only
 the Go standard library — no Gorilla, no third-party transport.
 
-This is a reusable nested module of the soshell repository
-(`github.com/lee8oi/soshell/ws`), consumed by the root module via a
-relative `replace` directive.
+This is a reusable module originally designed for the soshell project. 
 
 ## Feature scope
 

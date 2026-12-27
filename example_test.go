@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"time"
 
-	"github.com/lee8oi/soshell/ws"
+	"github.com/lee8oi/websockets"
 )
 
 // ExampleUpgrade shows a minimal echo server: upgrade the HTTP request
