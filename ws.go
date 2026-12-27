@@ -1,10 +1,10 @@
-// Package ws implements the server side of RFC 6455 (The WebSocket
+// Package websockets implements the server side of RFC 6455 (The WebSocket
 // Protocol) using only the Go standard library.
 //
 // It intentionally supports a focused subset: text and
 // binary messages, ping/pong keepalive, the close handshake, and
 // read/write deadlines. Compression extensions are not negotiated.
-package ws
+package websockets
 
 import (
 	"crypto/sha1"
@@ -39,12 +39,12 @@ const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 // ErrClosed is returned by ReadMessage and WriteMessage after the
 // connection has been closed locally.
-var ErrClosed = errors.New("ws: connection closed")
+var ErrClosed = errors.New("websockets: connection closed")
 
 // HandshakeError reports a malformed WebSocket upgrade request.
 type HandshakeError struct{ msg string }
 
-func (e HandshakeError) Error() string { return "ws: bad handshake: " + e.msg }
+func (e HandshakeError) Error() string { return "websockets: bad handshake: " + e.msg }
 
 // CloseError is returned by ReadMessage when the peer closes the
 // connection via a close frame. Echoing the close is handled
@@ -56,7 +56,7 @@ type CloseError struct {
 }
 
 func (e CloseError) Error() string {
-	s := fmt.Sprintf("ws: peer closed connection (code %d)", e.Code)
+	s := fmt.Sprintf("websockets: peer closed connection (code %d)", e.Code)
 	if e.Reason != "" {
 		s += ": " + e.Reason
 	}

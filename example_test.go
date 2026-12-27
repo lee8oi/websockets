@@ -1,6 +1,6 @@
-package ws_test
+package websockets_test
 
-// Godoc examples for the ws package. Compiled and run by go test.
+// Godoc examples for the websockets package. Compiled and run by go test.
 
 import (
 	"fmt"
@@ -15,7 +15,7 @@ import (
 // and echo data messages back until the peer closes.
 func ExampleUpgrade() {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := ws.Upgrade(w, r)
+		conn, err := websockets.Upgrade(w, r)
 		if err != nil {
 			return
 		}
@@ -33,14 +33,14 @@ func ExampleUpgrade() {
 	defer srv.Close()
 
 	// srv.URL is http://127.0.0.1:port — ClientDial accepts http:// too.
-	c, err := ws.ClientDial(srv.URL+"/ws", 5*time.Second)
+	c, err := websockets.ClientDial(srv.URL+"/ws", 5*time.Second)
 	if err != nil {
 		fmt.Println("dial:", err)
 		return
 	}
 	defer c.Close()
 
-	if err := ws.ClientSendMessage(c, "ping"); err != nil {
+	if err := websockets.ClientSendMessage(c, "ping"); err != nil {
 		fmt.Println("send:", err)
 		return
 	}
@@ -57,7 +57,7 @@ func ExampleUpgrade() {
 // demonstrating the client side on its own.
 func ExampleClientDial() {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := ws.Upgrade(w, r, ws.MaxMessage(64<<10))
+		conn, err := websockets.Upgrade(w, r, websockets.MaxMessage(64<<10))
 		if err != nil {
 			return
 		}
@@ -72,14 +72,14 @@ func ExampleClientDial() {
 	}))
 	defer srv.Close()
 
-	c, err := ws.ClientDial(srv.URL+"/echo", 5*time.Second)
+	c, err := websockets.ClientDial(srv.URL+"/echo", 5*time.Second)
 	if err != nil {
 		fmt.Println("dial:", err)
 		return
 	}
 	defer c.Close()
 
-	if err := ws.ClientSendMessage(c, "hello"); err != nil {
+	if err := websockets.ClientSendMessage(c, "hello"); err != nil {
 		fmt.Println("send:", err)
 		return
 	}

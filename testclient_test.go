@@ -1,4 +1,4 @@
-package ws
+package websockets
 
 // Minimal RFC 6455 client implementation used only by tests to
 // exercise the server-side implementation from the other side of a

@@ -12,7 +12,7 @@
  * pre-fix, so the load-bearing reproduction lives here at the ws
  * layer with an expired deadline.
  */
-package ws
+package websockets
 
 import (
 	"bufio"

@@ -5,7 +5,7 @@
  * connection does not survive the violation, and no further data
  * frame ever arrives).
  */
-package ws
+package websockets
 
 import (
 	"errors"

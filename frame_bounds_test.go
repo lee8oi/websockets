@@ -14,7 +14,7 @@
  * not; conn.go's post-append check must refuse it (logic correct on
  * read, unpinned until now).
  */
-package ws
+package websockets
 
 import (
 	"errors"

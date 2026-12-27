@@ -1,4 +1,4 @@
-package ws
+package websockets
 
 import (
 	"crypto/rand"
@@ -74,7 +74,7 @@ func randomMask(mask *[4]byte) {
 	// crypto/rand is used to prevent cache-poisoning via chosen masks
 	// (RFC 6455 §10.8 mitigation).
 	if _, err := rand.Read(mask[:]); err != nil {
-		panic("ws: crypto/rand failure: " + err.Error())
+		panic("websockets: crypto/rand failure: " + err.Error())
 	}
 }
 
@@ -98,7 +98,7 @@ func clientDataFrame(opcode byte, payload []byte) []byte {
 // returned.
 type ProtocolError struct{ msg string }
 
-func (e ProtocolError) Error() string { return "ws: protocol violation: " + e.msg }
+func (e ProtocolError) Error() string { return "websockets: protocol violation: " + e.msg }
 
 // protocolViolation tears down the connection with a 1002 close after
 // returning the error to the caller.

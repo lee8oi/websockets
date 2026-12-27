@@ -1,4 +1,4 @@
-package ws
+package websockets
 
 // Regression tests for the dial-path defects (item 41): the client
 // handshake must send the FULL RequestURI (query string included,

@@ -1,4 +1,4 @@
-package ws
+package websockets
 
 // client.go implements the client side of RFC 6455 over a raw URL
 // dial. It exists for tests and local tooling (e.g. exercising a
@@ -18,7 +18,7 @@ import (
 )
 
 // ErrScheme reports an unsupported URL scheme.
-var ErrScheme = errors.New("ws: URL scheme must be ws or wss")
+var ErrScheme = errors.New("websockets: URL scheme must be ws or wss")
 
 // ClientDial connects to rawURL (ws://host/path) and performs the
 // opening handshake, returning the resulting connection. The
@@ -43,7 +43,7 @@ func ClientDial(rawURL string, timeout time.Duration) (*Conn, error) {
 			host += ":80"
 		}
 	case "wss", "https":
-		return nil, errors.New("ws: ClientDial does not support TLS; use ClientDialTLS")
+		return nil, errors.New("websockets: ClientDial does not support TLS; use ClientDialTLS")
 	default:
 		return nil, ErrScheme
 	}
@@ -69,7 +69,7 @@ func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config) (*Conn
 	switch u.Scheme {
 	case "wss", "https":
 	default:
-		return nil, errors.New("ws: ClientDialTLS requires a wss:// or https:// URL")
+		return nil, errors.New("websockets: ClientDialTLS requires a wss:// or https:// URL")
 	}
 	host := u.Host
 	if !strings.Contains(host, ":") {

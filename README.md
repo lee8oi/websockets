@@ -7,7 +7,7 @@ This is a reusable module originally designed for the soshell project.
 
 ## Feature scope
 
-* Text and binary messages (`ws.TextMessage`, `ws.BinaryMessage` —
+* Text and binary messages (`websockets.TextMessage`, `websockets.BinaryMessage` —
   typed `MessageType`)
 * Ping/pong keepalive (server `Ping`, automatic pong replies)
 * Close handshake with status codes; `CloseError` carries both the
@@ -19,7 +19,7 @@ This is a reusable module originally designed for the soshell project.
   (`wss://` / `https://`, with a configurable `*tls.Config`;
   `ServerName` defaults from the URL host)
 * Configurable maximum message size on the server side:
-  `ws.Upgrade(w, r, ws.MaxMessage(bytes))` — defaults are split
+  `websockets.Upgrade(w, r, websockets.MaxMessage(bytes))` — defaults are split
   (sweep B11): 16 KiB reads / 1 MiB writes
 
 Not supported: compression extensions (never negotiated).
@@ -31,7 +31,7 @@ See `example_test.go` for runnable godoc examples
 `go test`.
 
 ```go
-conn, err := ws.Upgrade(w, r)
+conn, err := websockets.Upgrade(w, r)
 if err != nil {
     log.Fatal(err)
 }
@@ -50,15 +50,15 @@ for {
 Client side:
 
 ```go
-conn, err := ws.ClientDial("ws://127.0.0.1:8080/ws", 5*time.Second)
-// TLS: ws.ClientDialTLS("wss://example.com/ws", 5*time.Second, nil)
+conn, err := websockets.ClientDial("ws://127.0.0.1:8080/ws", 5*time.Second)
+// TLS: websockets.ClientDialTLS("wss://example.com/ws", 5*time.Second, nil)
 ```
 
 ## Scope notes
 
 * The server side (`Upgrade`) is the production path; it performs the
   RFC 6455 opening handshake over `net/http` connections. Functional
-  options (`ws.MaxMessage`) configure per-connection limits; the
+  options (`websockets.MaxMessage`) configure per-connection limits; the
   defaults are 16 KiB reads / 1 MiB writes.
 * `ClientDial` is plaintext-only (`ws://` URLs) — a convenience for
   local tests and tooling. TLS dialing goes through `ClientDialTLS`,
