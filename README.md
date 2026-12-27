@@ -1,4 +1,4 @@
-# ws
+# WebSockets
 
 A hand-rolled RFC 6455 (WebSocket Protocol) implementation using only
 the Go standard library — no Gorilla, no third-party transport.
