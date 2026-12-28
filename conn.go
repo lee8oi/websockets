@@ -75,12 +75,25 @@ type Conn struct {
 	// Guarded by writeMu.
 	msgWriterOpen bool
 
-	// readErr is the first error returned by the read path. Once set,
-	// every later ReadMessage returns it: after a read error the frame
-	// stream may be out of sync (e.g. a timeout partway through a
-	// frame), so reads are never retried. Only the reader goroutine
-	// touches it.
+	// readErr is the first read error that left the frame stream
+	// unsynchronized (or ended the connection). Once set, every later
+	// read returns it. A timeout at a frame boundary leaves the stream
+	// synchronized and is not stored, so the caller may retry. Only
+	// the reader goroutine touches it.
 	readErr error
+
+	// frameRead counts the bytes consumed from the frame currently
+	// being read (header, mask key and payload). It is reset to 0 when
+	// a frame has been fully consumed, so frameRead == 0 means the
+	// stream is at a frame boundary.
+	frameRead int
+
+	// Fragmented-message reassembly state for ReadMessage, kept on the
+	// Conn so a retryable timeout between fragments can resume the
+	// message. fragType is -1 when no fragmented message is in
+	// progress.
+	fragType MessageType
+	fragBuf  []byte
 
 	// priorWriteDeadline mirrors the write deadline last set by the
 	// DATA path (SetWriteDeadline), so control-frame writers can
@@ -90,7 +103,7 @@ type Conn struct {
 }
 
 func newConn(nc net.Conn, br *bufio.Reader, maxRead, maxWrite int64) *Conn {
-	return &Conn{conn: nc, br: br, maxRead: maxRead, maxWrite: maxWrite}
+	return &Conn{conn: nc, br: br, maxRead: maxRead, maxWrite: maxWrite, fragType: -1}
 }
 
 // SetIdleRefresh arms control-frame deadline refreshes: after a
@@ -129,29 +142,61 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 // assembled from fragments; control frames interleaved between
 // fragments are handled per RFC 6455 §5.4.
 //
-// Read errors are permanent. Once ReadMessage returns an error other
-// than a caller mistake, every later call returns that same error,
-// because a timeout or short read may have consumed part of a frame
-// and left the stream unsynchronized. Close the connection instead of
-// retrying. A peer close is reported as CloseError on every call.
-func (c *Conn) ReadMessage() (mt MessageType, data []byte, err error) {
+// Read errors are permanent once the stream is unsynchronized: any
+// error after at least one byte of a frame has been consumed, any
+// protocol or UTF-8 violation, a peer close, and any non-timeout I/O
+// error (EOF, reset) make every later read return that same error.
+// Close the connection instead of retrying. A peer close is reported
+// as CloseError on every call.
+//
+// A timeout (an error with Timeout() true) that happens at a frame
+// boundary, before any byte of the next frame has been read, is
+// retryable: it is returned, the connection stays usable, and a later
+// call after extending the deadline reads the next message normally.
+// This also holds between the fragments of a fragmented message: the
+// fragments already received are kept, and the retry continues
+// reassembling the same message.
+func (c *Conn) ReadMessage() (MessageType, []byte, error) {
 	if c.readErr != nil {
 		return 0, nil, c.readErr
 	}
-	defer func() {
-		if err != nil && c.readErr == nil {
-			c.readErr = err
-		}
-	}()
 	if err := c.retireReader(); err != nil {
-		return 0, nil, err
+		return 0, nil, c.noteReadErr(err)
 	}
-	return c.readMessage()
+	mt, data, err := c.readMessage()
+	return mt, data, c.noteReadErr(err)
+}
+
+// readFull reads exactly len(buf) bytes, counting them toward the
+// current frame.
+func (c *Conn) readFull(buf []byte) (int, error) {
+	n, err := io.ReadFull(c.br, buf)
+	c.frameRead += n
+	return n, err
+}
+
+// isTimeout reports whether err is a timeout (deadline expiry).
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// noteReadErr records err as the connection's permanent read error
+// unless it is a timeout at a frame boundary, and returns err.
+func (c *Conn) noteReadErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isTimeout(err) && c.frameRead == 0 {
+		return err
+	}
+	if c.readErr == nil {
+		c.readErr = err
+	}
+	return err
 }
 
 func (c *Conn) readMessage() (MessageType, []byte, error) {
-	pendingType := MessageType(-1) // opcode of the message being reassembled
-	var pending []byte
 	for {
 		final, opcode, payload, err := c.readFrame()
 		if err != nil {
@@ -207,36 +252,40 @@ func (c *Conn) readMessage() (MessageType, []byte, error) {
 			c.conn.Close()
 			return 0, nil, CloseError{Code: code, Reason: reason}
 		case opContinuation:
-			if pendingType == -1 {
+			if c.fragType == -1 {
 				return 0, nil, c.protocolViolation("continuation without initial frame")
 			}
-			pending = append(pending, payload...)
-			if int64(len(pending)) > c.maxRead {
+			c.fragBuf = append(c.fragBuf, payload...)
+			if int64(len(c.fragBuf)) > c.maxRead {
 				return 0, nil, c.protocolViolation("message exceeds maximum size")
 			}
 			if final {
 				// UTF-8 validation runs after reassembly
 				// (RFC 6455 §5.6): fragments may split a
 				// multi-byte rune; binary is never checked.
-				if pendingType == TextMessage && !utf8.Valid(pending) {
+				if c.fragType == TextMessage && !utf8.Valid(c.fragBuf) {
 					return 0, nil, c.payloadViolation("invalid UTF-8 in text message")
 				}
-				return pendingType, pending, nil
+				mt, msg := c.fragType, c.fragBuf
+				c.fragType, c.fragBuf = -1, nil
+				return mt, msg, nil
 			}
 		case opText, opBinary:
-			if pendingType != -1 {
+			if c.fragType != -1 {
 				return 0, nil, c.protocolViolation("new data frame during fragmented message")
 			}
-			pendingType = MessageType(opcode)
-			pending = payload
-			if int64(len(pending)) > c.maxRead {
+			c.fragType = MessageType(opcode)
+			c.fragBuf = payload
+			if int64(len(c.fragBuf)) > c.maxRead {
 				return 0, nil, c.protocolViolation("message exceeds maximum size")
 			}
 			if final {
-				if pendingType == TextMessage && !utf8.Valid(pending) {
+				if c.fragType == TextMessage && !utf8.Valid(c.fragBuf) {
 					return 0, nil, c.payloadViolation("invalid UTF-8 in text message")
 				}
-				return pendingType, pending, nil
+				mt, msg := c.fragType, c.fragBuf
+				c.fragType, c.fragBuf = -1, nil
+				return mt, msg, nil
 			}
 		default:
 			return 0, nil, c.protocolViolation("reserved opcode")
@@ -247,7 +296,7 @@ func (c *Conn) readMessage() (MessageType, []byte, error) {
 // readFrame reads one complete frame from the wire.
 func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) {
 	var hdr [2]byte
-	if _, err = io.ReadFull(c.br, hdr[:]); err != nil {
+	if _, err = c.readFull(hdr[:]); err != nil {
 		return
 	}
 	final = hdr[0]&0x80 != 0
@@ -263,7 +312,7 @@ func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) 
 	switch {
 	case length == 126:
 		var ext [2]byte
-		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
+		if _, err = c.readFull(ext[:]); err != nil {
 			return
 		}
 		length = int64(binary.BigEndian.Uint16(ext[:]))
@@ -274,7 +323,7 @@ func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) 
 		}
 	case length == 127:
 		var ext [8]byte
-		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
+		if _, err = c.readFull(ext[:]); err != nil {
 			return
 		}
 		u := binary.BigEndian.Uint64(ext[:])
@@ -315,17 +364,18 @@ func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) 
 
 	var mask [4]byte
 	if masked {
-		if _, err = io.ReadFull(c.br, mask[:]); err != nil {
+		if _, err = c.readFull(mask[:]); err != nil {
 			return
 		}
 	}
 	payload = make([]byte, length)
-	if _, err = io.ReadFull(c.br, payload); err != nil {
+	if _, err = c.readFull(payload); err != nil {
 		return
 	}
 	if masked {
 		applyMask(mask, payload)
 	}
+	c.frameRead = 0 // frame fully consumed: back at a boundary
 	return
 }
 

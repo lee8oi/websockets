@@ -38,10 +38,17 @@ This is a reusable module originally designed for the soshell project.
   are handled (pings get pongs), and pings can be sent between
   fragments of an open writer. The read and write limits apply to
   streamed messages, and streamed text is UTF-8 checked as it is read
-* Read errors are permanent: once `ReadMessage` (or `NextReader`)
-  returns an error, every later read returns that same error, because
-  a timeout partway through a frame can leave the stream out of sync.
-  Close the connection instead of retrying
+* Read errors are permanent only once the stream is unsynchronized:
+  any error after at least one byte of a frame has been consumed, any
+  protocol or UTF-8 violation, a peer close, and any non-timeout I/O
+  error (EOF, reset) make every later `ReadMessage`, `NextReader` or
+  streamed read return that same error. Close the connection instead
+  of retrying. A timeout that happens at a frame boundary, before any
+  byte of the next frame has been read, is retryable: it is returned
+  and the connection stays usable, so a later read after extending the
+  deadline works as in v0.3.0. This includes a timeout between the
+  fragments of a fragmented message; the fragments already received
+  are kept and the retry continues the same message
 * **Behaviour change: stricter protocol validation.** Connections
   are now failed (1002) for nonzero RSV bits, masked frames sent by a
   server, and non-minimal payload length encodings. The server

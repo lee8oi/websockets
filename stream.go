@@ -26,7 +26,7 @@ type frameHeader struct {
 // mask key when present. It applies the same checks as readFrame.
 func (c *Conn) readFrameHeader() (h frameHeader, err error) {
 	var hdr [2]byte
-	if _, err = io.ReadFull(c.br, hdr[:]); err != nil {
+	if _, err = c.readFull(hdr[:]); err != nil {
 		return
 	}
 	h.final = hdr[0]&0x80 != 0
@@ -40,7 +40,7 @@ func (c *Conn) readFrameHeader() (h frameHeader, err error) {
 	switch {
 	case h.length == 126:
 		var ext [2]byte
-		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
+		if _, err = c.readFull(ext[:]); err != nil {
 			return
 		}
 		h.length = int64(binary.BigEndian.Uint16(ext[:]))
@@ -50,7 +50,7 @@ func (c *Conn) readFrameHeader() (h frameHeader, err error) {
 		}
 	case h.length == 127:
 		var ext [8]byte
-		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
+		if _, err = c.readFull(ext[:]); err != nil {
 			return
 		}
 		u := binary.BigEndian.Uint64(ext[:])
@@ -81,9 +81,12 @@ func (c *Conn) readFrameHeader() (h frameHeader, err error) {
 		return
 	}
 	if h.masked {
-		if _, err = io.ReadFull(c.br, h.mask[:]); err != nil {
+		if _, err = c.readFull(h.mask[:]); err != nil {
 			return
 		}
+	}
+	if h.length == 0 {
+		c.frameRead = 0 // empty frame fully consumed
 	}
 	return
 }
@@ -93,12 +96,13 @@ func (c *Conn) readFrameHeader() (h frameHeader, err error) {
 // frames and protocol violations, mirroring ReadMessage.
 func (c *Conn) handleControlFrame(h frameHeader) error {
 	payload := make([]byte, h.length)
-	if _, err := io.ReadFull(c.br, payload); err != nil {
+	if _, err := c.readFull(payload); err != nil {
 		return err
 	}
 	if h.masked {
 		applyMask(h.mask, payload)
 	}
+	c.frameRead = 0 // control frame fully consumed
 	switch h.opcode {
 	case opPing:
 		_ = c.writeControl(opPong, payload)
@@ -157,6 +161,10 @@ type messageReader struct {
 	// incomplete trailing rune carried to the next chunk.
 	tail [utf8.UTFMax]byte
 	tn   int
+
+	// prefix holds fragments already reassembled by ReadMessage
+	// before the message was handed to this reader.
+	prefix []byte
 }
 
 // NextReader returns the type of the next data message and a reader
@@ -179,19 +187,34 @@ type messageReader struct {
 // rest is discarded first. Later reads on the old reader return
 // ErrReaderStale.
 //
-// As with ReadMessage, read errors are permanent: after an error
-// other than io.EOF, later reads and NextReader calls return it.
-func (c *Conn) NextReader() (mt MessageType, r io.Reader, err error) {
+// Read errors follow the same rules as ReadMessage: an error is
+// permanent once the stream is unsynchronized (any error after at
+// least one byte of a frame has been consumed, a protocol or UTF-8
+// violation, a close, or a non-timeout I/O error), and later reads
+// and NextReader calls return it. A timeout at a frame boundary,
+// before any byte of the next frame has been read, is retryable,
+// including between the fragments of a message and while NextReader
+// or ReadMessage discards an unread streamed message.
+func (c *Conn) NextReader() (MessageType, io.Reader, error) {
 	if c.readErr != nil {
 		return 0, nil, c.readErr
 	}
-	defer func() {
-		if err != nil && c.readErr == nil {
-			c.readErr = err
-		}
-	}()
 	if err := c.retireReader(); err != nil {
-		return 0, nil, err
+		return 0, nil, c.noteReadErr(err)
+	}
+	mt, r, err := c.nextReader()
+	return mt, r, c.noteReadErr(err)
+}
+
+func (c *Conn) nextReader() (MessageType, io.Reader, error) {
+	if c.fragType != -1 {
+		// ReadMessage timed out between fragments of a message and
+		// the caller switched to NextReader: stream the rest of that
+		// message, delivering the fragments already received first.
+		mr := &messageReader{c: c, mt: c.fragType, prefix: c.fragBuf}
+		c.fragType, c.fragBuf = -1, nil
+		c.curReader = mr
+		return mr.mt, mr, nil
 	}
 	for {
 		h, herr := c.readFrameHeader()
@@ -232,7 +255,11 @@ func (c *Conn) retireReader() error {
 	}
 	if !r.done {
 		if err := r.discard(); err != nil {
-			r.done = true
+			if !(isTimeout(err) && c.frameRead == 0 && c.readErr == nil) {
+				r.done = true
+			}
+			// A retryable timeout leaves the reader current so
+			// the next call resumes discarding.
 			return err
 		}
 	}
@@ -241,8 +268,13 @@ func (c *Conn) retireReader() error {
 	return nil
 }
 
-// fail records err on the reader and returns it.
+// fail records err on the reader and returns it. A timeout at a
+// frame boundary is retryable: it is returned without ending the
+// reader or the connection.
 func (r *messageReader) fail(err error) error {
+	if isTimeout(err) && r.c.frameRead == 0 {
+		return err
+	}
 	r.done = true
 	r.err = err
 	if r.c.readErr == nil {
@@ -334,6 +366,15 @@ func (r *messageReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		r.total += int64(n)
+		if verr := r.checkUTF8(p[:n]); verr != nil {
+			return n, verr
+		}
+		return n, nil
+	}
 	for r.remain == 0 {
 		if r.final {
 			return 0, r.finish()
@@ -345,7 +386,7 @@ func (r *messageReader) Read(p []byte) (int, error) {
 	if int64(len(p)) > r.remain {
 		p = p[:r.remain]
 	}
-	n, err := io.ReadFull(r.c.br, p)
+	n, err := r.c.readFull(p)
 	if n > 0 && r.masked {
 		for i := 0; i < n; i++ {
 			p[i] ^= r.mask[(r.maskOff+i)&3]
@@ -353,6 +394,9 @@ func (r *messageReader) Read(p []byte) (int, error) {
 		r.maskOff += n
 	}
 	r.remain -= int64(n)
+	if r.remain == 0 {
+		r.c.frameRead = 0 // frame fully consumed
+	}
 	r.total += int64(n)
 	if r.total > r.c.maxRead {
 		return n, r.fail(r.c.protocolViolation("message exceeds maximum size"))

@@ -170,7 +170,10 @@ func TestMidFrameTimeoutIsSticky(t *testing.T) {
 	}
 }
 
-func TestIdleTimeoutIsSticky(t *testing.T) {
+// TestIdleTimeoutIsRetryable: a timeout before any byte of the next
+// frame is read leaves the stream synchronized, so a later read after
+// extending the deadline succeeds.
+func TestIdleTimeoutIsRetryable(t *testing.T) {
 	c, cc := serverConnPair(t)
 	c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 	_, _, err1 := c.ReadMessage()
@@ -179,8 +182,8 @@ func TestIdleTimeoutIsSticky(t *testing.T) {
 	}
 	cc.writeText("late")
 	c.SetReadDeadline(time.Time{})
-	if _, _, err2 := c.ReadMessage(); err2 != err1 {
-		t.Fatalf("second ReadMessage = %v, want the stored error %v", err2, err1)
+	if _, data, err2 := c.ReadMessage(); err2 != nil || string(data) != "late" {
+		t.Fatalf("second ReadMessage = %q, %v, want %q", data, err2, "late")
 	}
 }
 
