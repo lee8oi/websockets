@@ -59,16 +59,9 @@ func ClientDial(rawURL string, timeout time.Duration, opts ...Option) (*Conn, er
 	if err != nil {
 		return nil, err
 	}
-	host := u.Host
+	host := dialAddr(u, "80")
 	switch u.Scheme {
-	case "ws":
-		if !strings.Contains(host, ":") {
-			host += ":80"
-		}
-	case "http":
-		if !strings.Contains(host, ":") {
-			host += ":80"
-		}
+	case "ws", "http":
 	case "wss", "https":
 		return nil, errors.New("websockets: ClientDial does not support TLS; use ClientDialTLS")
 	default:
@@ -78,7 +71,41 @@ func ClientDial(rawURL string, timeout time.Duration, opts ...Option) (*Conn, er
 	if err != nil {
 		return nil, err
 	}
-	return ClientHandshake(nc, u, opts...)
+	return handshakeWithTimeout(nc, u, timeout, opts...)
+}
+
+// dialAddr returns the TCP address for u, adding the default port
+// when the URL has none. IPv6 literals are handled correctly:
+// u.Host "[::1]" has no port even though it contains colons.
+func dialAddr(u *url.URL, defaultPort string) string {
+	if _, _, err := net.SplitHostPort(u.Host); err == nil {
+		return u.Host
+	}
+	return net.JoinHostPort(u.Hostname(), defaultPort)
+}
+
+// handshakeWithTimeout runs ClientHandshake with timeout applied as a
+// deadline on nc, so a peer that accepts the connection but never
+// completes the TLS or HTTP handshake cannot hang the dial. The
+// deadline is cleared before a successful return.
+func handshakeWithTimeout(nc net.Conn, u *url.URL, timeout time.Duration, opts ...Option) (*Conn, error) {
+	if timeout > 0 {
+		if err := nc.SetDeadline(time.Now().Add(timeout)); err != nil {
+			nc.Close()
+			return nil, err
+		}
+	}
+	c, err := ClientHandshake(nc, u, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if timeout > 0 {
+		if err := nc.SetDeadline(time.Time{}); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
+	return c, nil
 }
 
 // ClientDialTLS connects to rawURL (wss://host/path or https://host/path)
@@ -100,10 +127,7 @@ func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config, opts .
 	default:
 		return nil, errors.New("websockets: ClientDialTLS requires a wss:// or https:// URL")
 	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		host += ":443"
-	}
+	host := dialAddr(u, "443")
 	nc, err := net.DialTimeout("tcp", host, timeout)
 	if err != nil {
 		return nil, err
@@ -116,7 +140,7 @@ func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config, opts .
 		c2.ServerName = hostnameOnly(u.Host)
 		cfg = c2
 	}
-	return ClientHandshake(tls.Client(nc, cfg), u, opts...)
+	return handshakeWithTimeout(tls.Client(nc, cfg), u, timeout, opts...)
 }
 
 // hostnameOnly strips the port from a host:port authority.
@@ -171,20 +195,20 @@ func ClientHandshake(nc net.Conn, u *url.URL, opts ...Option) (*Conn, error) {
 		return nil, err
 	}
 
-	br := bufio.NewReader(nc)
-	line, err := readHTTPHeaderLine(br)
+	hr := &handshakeReader{br: bufio.NewReader(nc)}
+	line, err := hr.readLine()
 	if err != nil {
 		nc.Close()
 		return nil, err
 	}
-	if !strings.Contains(line, "101") {
+	if err := checkStatusLine(line); err != nil {
 		nc.Close()
-		return nil, HandshakeError{"unexpected response: " + strings.TrimSpace(line)}
+		return nil, err
 	}
-	var accept, connection string
+	var accept, connection, upgrade string
 	var subproto []string
 	for {
-		line, err = readHTTPHeaderLine(br)
+		line, err = hr.readLine()
 		if err != nil {
 			nc.Close()
 			return nil, err
@@ -198,9 +222,15 @@ func ClientHandshake(nc net.Conn, u *url.URL, opts ...Option) (*Conn, error) {
 			accept = strings.TrimSpace(line[len("Sec-WebSocket-Accept:"):])
 		case strings.HasPrefix(lower, "connection:"):
 			connection = strings.TrimSpace(line[len("Connection:"):])
+		case strings.HasPrefix(lower, "upgrade:"):
+			upgrade = strings.TrimSpace(line[len("Upgrade:"):])
 		case strings.HasPrefix(lower, "sec-websocket-protocol:"):
 			subproto = append(subproto, strings.TrimSpace(line[len("Sec-WebSocket-Protocol:"):]))
 		}
+	}
+	if !tokenList(upgrade, "websocket") {
+		nc.Close()
+		return nil, HandshakeError{"'Upgrade: websocket' missing in response"}
 	}
 	if !tokenList(connection, "upgrade") {
 		nc.Close()
@@ -238,22 +268,66 @@ func ClientHandshake(nc net.Conn, u *url.URL, opts ...Option) (*Conn, error) {
 		}
 		sub = tok
 	}
-	c := newConn(nc, br, cfg.maxRead, cfg.maxWrite)
+	c := newConn(nc, hr.br, cfg.maxRead, cfg.maxWrite)
 	c.client = true
 	c.subprotocol = sub
 	return c, nil
 }
 
-// readHTTPHeaderLine reads one CRLF-terminated header line.
-func readHTTPHeaderLine(br *bufio.Reader) (string, error) {
-	s, err := br.ReadString('\n')
-	if err != nil {
-		return "", err
+// Handshake response size limits: a misbehaving server must not be
+// able to make the client buffer an unbounded header.
+const (
+	maxHandshakeLine    = 8 << 10  // per status/header line, CRLF included
+	maxHandshakeHeaders = 64 << 10 // status line plus all header lines
+)
+
+// handshakeReader reads CRLF-terminated handshake lines with bounds.
+// Bytes buffered past the end of the headers stay in br, which is
+// handed to the Conn.
+type handshakeReader struct {
+	br    *bufio.Reader
+	total int
+}
+
+// readLine reads one CRLF-terminated line, failing when the line
+// exceeds maxHandshakeLine or the response exceeds
+// maxHandshakeHeaders.
+func (h *handshakeReader) readLine() (string, error) {
+	var buf []byte
+	for {
+		chunk, err := h.br.ReadSlice('\n')
+		buf = append(buf, chunk...)
+		h.total += len(chunk)
+		if len(buf) > maxHandshakeLine {
+			return "", HandshakeError{"handshake header line too long"}
+		}
+		if h.total > maxHandshakeHeaders {
+			return "", HandshakeError{"handshake response headers too large"}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		break
 	}
+	s := string(buf)
 	if !strings.HasSuffix(s, "\r\n") {
 		return "", HandshakeError{"malformed header line"}
 	}
 	return s, nil
+}
+
+// checkStatusLine requires an HTTP/1.1 status line with code 101
+// (RFC 6455 §4.1).
+func checkStatusLine(line string) error {
+	bad := HandshakeError{"unexpected response: " + strings.TrimSpace(line)}
+	parts := strings.SplitN(strings.TrimSuffix(line, "\r\n"), " ", 3)
+	if len(parts) < 2 || parts[0] != "HTTP/1.1" || parts[1] != "101" {
+		return bad
+	}
+	return nil
 }
 
 // ClientSendMessage writes one masked text message. Conn methods may
