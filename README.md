@@ -20,7 +20,42 @@ This is a reusable module originally designed for the soshell project.
   `ServerName` defaults from the URL host)
 * Configurable maximum message size on the server side:
   `websockets.Upgrade(w, r, websockets.MaxMessage(bytes))` — defaults are split
-  (sweep B11): 16 KiB reads / 1 MiB writes
+  16 KiB reads / 1 MiB writes. `websockets.MaxReadMessage(bytes)` and
+  `websockets.MaxWriteMessage(bytes)` set one direction only
+  (`MaxMessage` still sets both; when options are combined, the one
+  applied last wins for the direction it sets)
+* Context-aware dialing: `websockets.DialContext(ctx, url, opts...)`
+  and `websockets.DialTLSContext(ctx, url, tlsConfig, opts...)`.
+  Canceling the context or reaching its deadline aborts the TCP dial,
+  the TLS handshake and the opening handshake. `ClientDial` and
+  `ClientDialTLS` are unchanged and now apply their timeout to the
+  whole dial, handshake included
+* Streaming: `conn.NextReader()` returns the next data message's type
+  and an `io.Reader` that streams it across fragments without
+  buffering the whole message; `conn.NextWriter(mt)` returns an
+  `io.WriteCloser` that sends each `Write` as a fragment and finishes
+  the message on `Close`. Control frames interleaved with fragments
+  are handled (pings get pongs), and pings can be sent between
+  fragments of an open writer. The read and write limits apply to
+  streamed messages, and streamed text is UTF-8 checked as it is read
+* Read errors are permanent: once `ReadMessage` (or `NextReader`)
+  returns an error, every later read returns that same error, because
+  a timeout partway through a frame can leave the stream out of sync.
+  Close the connection instead of retrying
+* **Behaviour change: stricter protocol validation.** Connections
+  are now failed (1002) for nonzero RSV bits, masked frames sent by a
+  server, and non-minimal payload length encodings. The server
+  rejects `Sec-WebSocket-Key` values that are not base64 for exactly
+  16 bytes, and upgrade requests below HTTP/1.1, with 400. The client
+  requires an HTTP/1.1 101 status line and an `Upgrade: websocket`
+  response header, limits handshake response headers (8 KiB per line,
+  64 KiB total), and its dial timeout now covers the handshake.
+  `Upgrade` also works behind middleware that wraps the
+  `ResponseWriter`, as long as the wrapper has an `Unwrap()` method.
+  `WriteMessage` with an invalid message type or a payload over the
+  write limit now returns an error and leaves the connection open,
+  instead of sending the peer a 1002 close (the oversize case
+  previously deadlocked)
 * Subprotocol negotiation (RFC 6455 §1.9): `websockets.Subprotocols`
   lists candidates in server preference order on `Upgrade`, or the
   client's offer on `ClientDial`; `conn.Subprotocol()` reports the

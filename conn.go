@@ -16,20 +16,15 @@ import (
 
 const (
 	// defaultMaxMessage bounds messages this side WRITES (outbound).
-	// Deliberately NOT lowered alongside the read limit (sweep B11):
-	// an inbound-tuned cap must never truncate an outbound frame —
-	// a large /who listing or fan-out broadcast still ships whole.
+	// Deliberately not lowered alongside the read limit: an
+	// inbound-tuned cap must never truncate an outbound frame —
+	// a large listing or fan-out broadcast still ships whole.
 	defaultMaxMessage = 1 << 20 // 1 MiB
 
-	// defaultMaxRead bounds messages this side READS (inbound,
-	// sweep B11): lowered 1 MiB -> 16 KiB (auditor band 8-16 KiB,
-	// picked at the top: the longest legitimate inbound payload is
-	// a chat line — 084 caps length at 1,000 code points, ≤4 KiB
-	// worst-case UTF-8 — or a command/JSON envelope, both well
-	// under). Refused BEFORE the payload buffer is allocated
-	// (readFrame checks the length header first). Under the
-	// command floor, not overlapping it: 084's length cap and
-	// 108's token bucket still apply above this transport bound.
+	// defaultMaxRead bounds messages this side READS (inbound) on
+	// server connections. Oversized frames are refused BEFORE the
+	// payload buffer is allocated (the length header is checked
+	// first).
 	defaultMaxRead = 16 << 10 // 16 KiB
 )
 
@@ -295,12 +290,9 @@ func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) 
 		}
 	}
 
-	// length < 0: a 64-bit length with the top bit set casts
-	// NEGATIVE (audit F3) — it would sail past the comparison below
-	// and panic at the allocation. Reject it here, alongside the
-	// over-limit check and BEFORE any allocation, on the same
-	// protocolViolation/1002 path.
-	if length < 0 || length > c.maxRead {
+	// A 64-bit length with the top bit set was already rejected
+	// above, so length is non-negative here.
+	if length > c.maxRead {
 		err = c.protocolViolation("frame exceeds maximum size")
 		return
 	}
@@ -377,8 +369,7 @@ func (c *Conn) Ping() error {
 // controlFrameFor builds a control frame honoring the connection's
 // direction: client-mode conns mask all outbound frames (RFC 6455
 // §5.3 — client-to-server frames MUST be masked), server-mode conns
-// send unmasked. Fixes the client-mode unmasked-control defect
-// (auditor finding F6).
+// send unmasked.
 func (c *Conn) controlFrameFor(opcode byte, payload []byte) []byte {
 	if c.client {
 		return buildFrame(frameOpts{client: true}, opcode, payload)

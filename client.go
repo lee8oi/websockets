@@ -205,9 +205,9 @@ func hostnameOnly(authority string) string {
 // server-only options (RequireSubprotocol) are documented no-ops.
 func ClientHandshake(nc net.Conn, u *url.URL, opts ...Option) (*Conn, error) {
 	// Client conns keep the 1 MiB default in BOTH directions: the
-	// security boundary is the SERVER's read cap (sweep B11) — our
-	// client must still tolerate a full-size server frame and be
-	// able to drive an oversized frame at the server for tests.
+	// security boundary is the SERVER's read cap — our client must
+	// still tolerate a full-size server frame and be able to drive
+	// an oversized frame at the server for tests.
 	cfg := upgradeConfig{maxRead: defaultMaxMessage, maxWrite: defaultMaxMessage}
 	for _, opt := range opts {
 		opt(&cfg)
