@@ -70,6 +70,13 @@ type Conn struct {
 	writeMu sync.Mutex // serializes frame writes and closed flag
 	closed  bool       // guarded by writeMu
 
+	// readErr is the first error returned by the read path. Once set,
+	// every later ReadMessage returns it: after a read error the frame
+	// stream may be out of sync (e.g. a timeout partway through a
+	// frame), so reads are never retried. Only the reader goroutine
+	// touches it.
+	readErr error
+
 	// priorWriteDeadline mirrors the write deadline last set by the
 	// DATA path (SetWriteDeadline), so control-frame writers can
 	// install their own fresh deadline and restore this one afterward.
@@ -115,7 +122,25 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 // ping and pong control frames. Text and binary messages are
 // assembled from fragments; control frames interleaved between
 // fragments are handled per RFC 6455 §5.4.
-func (c *Conn) ReadMessage() (MessageType, []byte, error) {
+//
+// Read errors are permanent. Once ReadMessage returns an error other
+// than a caller mistake, every later call returns that same error,
+// because a timeout or short read may have consumed part of a frame
+// and left the stream unsynchronized. Close the connection instead of
+// retrying. A peer close is reported as CloseError on every call.
+func (c *Conn) ReadMessage() (mt MessageType, data []byte, err error) {
+	if c.readErr != nil {
+		return 0, nil, c.readErr
+	}
+	defer func() {
+		if err != nil && c.readErr == nil {
+			c.readErr = err
+		}
+	}()
+	return c.readMessage()
+}
+
+func (c *Conn) readMessage() (MessageType, []byte, error) {
 	pendingType := MessageType(-1) // opcode of the message being reassembled
 	var pending []byte
 	for {
@@ -218,6 +243,12 @@ func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) 
 	}
 	final = hdr[0]&0x80 != 0
 	opcode = hdr[0] & 0x0F
+	if hdr[0]&0x70 != 0 {
+		// RFC 6455 §5.2: RSV bits must be 0 unless an extension
+		// negotiated their meaning; this library negotiates none.
+		err = c.protocolViolation("nonzero RSV bits")
+		return
+	}
 	masked := hdr[1]&0x80 != 0
 	length := int64(hdr[1] & 0x7F)
 	switch {
@@ -227,12 +258,27 @@ func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) 
 			return
 		}
 		length = int64(binary.BigEndian.Uint16(ext[:]))
+		if length < 126 {
+			// RFC 6455 §5.2: the length must use the minimal encoding.
+			err = c.protocolViolation("non-minimal 16-bit length encoding")
+			return
+		}
 	case length == 127:
 		var ext [8]byte
 		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
 			return
 		}
-		length = int64(binary.BigEndian.Uint64(ext[:]))
+		u := binary.BigEndian.Uint64(ext[:])
+		if u>>63 != 0 {
+			// Top bit set: would cast negative. Reject before allocation.
+			err = c.protocolViolation("frame exceeds maximum size")
+			return
+		}
+		length = int64(u)
+		if length < 65536 {
+			err = c.protocolViolation("non-minimal 64-bit length encoding")
+			return
+		}
 	}
 
 	// length < 0: a 64-bit length with the top bit set casts
@@ -247,6 +293,11 @@ func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) 
 	if !masked && !c.client {
 		// RFC 6455 §5.1: client-to-server frames must be masked.
 		err = c.protocolViolation("unmasked client frame")
+		return
+	}
+	if masked && c.client {
+		// RFC 6455 §5.1: server-to-client frames must not be masked.
+		err = c.protocolViolation("masked server frame")
 		return
 	}
 
