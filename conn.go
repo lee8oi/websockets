@@ -73,6 +73,13 @@ type Conn struct {
 	writeMu sync.Mutex // serializes frame writes and closed flag
 	closed  bool       // guarded by writeMu
 
+	// curReader is the most recent reader returned by NextReader.
+	curReader *messageReader
+
+	// msgWriterOpen is true while a NextWriter message is open.
+	// Guarded by writeMu.
+	msgWriterOpen bool
+
 	// readErr is the first error returned by the read path. Once set,
 	// every later ReadMessage returns it: after a read error the frame
 	// stream may be out of sync (e.g. a timeout partway through a
@@ -141,6 +148,9 @@ func (c *Conn) ReadMessage() (mt MessageType, data []byte, err error) {
 			c.readErr = err
 		}
 	}()
+	if err := c.retireReader(); err != nil {
+		return 0, nil, err
+	}
 	return c.readMessage()
 }
 
@@ -341,6 +351,9 @@ func (c *Conn) WriteMessage(opcode MessageType, data []byte) error {
 		return errors.New("websockets: WriteMessage: message exceeds maximum size")
 	}
 	return c.withWrite(func() ([]byte, error) {
+		if c.msgWriterOpen {
+			return nil, errors.New("websockets: WriteMessage: a streamed message is open")
+		}
 		if c.client { // client->server frames must be masked (RFC 6455 §5.3)
 			return clientDataFrame(byte(opcode), data), nil
 		}
