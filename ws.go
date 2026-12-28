@@ -338,7 +338,8 @@ func chooseSubprotocol(serverList, offered []string) string {
 // headers, hijacks the connection, and writes the 101 response.
 //
 // The ResponseWriter must implement http.Hijacker (all net/http
-// server writers do).
+// server writers do), directly or through an Unwrap()
+// http.ResponseWriter method on a wrapper.
 //
 // Handshake order: request validation, then the origin check
 // (AllowOrigins / CheckOrigin — RFC 6455 §10.2, forbidden origins
@@ -349,6 +350,10 @@ func Upgrade(w http.ResponseWriter, r *http.Request, opts ...Option) (*Conn, err
 	cfg := upgradeConfig{maxRead: defaultMaxRead, maxWrite: defaultMaxMessage}
 	for _, opt := range opts {
 		opt(&cfg)
+	}
+	if !r.ProtoAtLeast(1, 1) {
+		http.Error(w, "websocket: HTTP/1.1 required", http.StatusBadRequest)
+		return nil, HandshakeError{"HTTP/1.1 or later required"}
 	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "websocket: method not allowed", http.StatusMethodNotAllowed)
@@ -371,6 +376,11 @@ func Upgrade(w http.ResponseWriter, r *http.Request, opts ...Option) (*Conn, err
 	if key == "" {
 		http.Error(w, "websocket: missing 'Sec-WebSocket-Key'", http.StatusBadRequest)
 		return nil, HandshakeError{"'Sec-WebSocket-Key' header required"}
+	}
+	// RFC 6455 §4.1: the key is a base64-encoded 16-byte nonce.
+	if kb, err := base64.StdEncoding.DecodeString(key); err != nil || len(kb) != 16 {
+		http.Error(w, "websocket: invalid 'Sec-WebSocket-Key'", http.StatusBadRequest)
+		return nil, HandshakeError{"'Sec-WebSocket-Key' must be base64 for 16 bytes"}
 	}
 
 	// Origin check (RFC 6455 §10.2) runs before subprotocol
@@ -411,12 +421,13 @@ func Upgrade(w http.ResponseWriter, r *http.Request, opts ...Option) (*Conn, err
 		}
 	}
 
-	hj, ok := w.(http.Hijacker)
-	if !ok {
+	// ResponseController follows Unwrap on wrapped ResponseWriters
+	// (middleware), so hijacking works behind such wrappers.
+	netConn, brw, err := http.NewResponseController(w).Hijack()
+	if errors.Is(err, http.ErrNotSupported) {
 		http.Error(w, "websocket: connection cannot be hijacked", http.StatusInternalServerError)
 		return nil, HandshakeError{"ResponseWriter does not implement http.Hijacker"}
 	}
-	netConn, brw, err := hj.Hijack()
 	if err != nil {
 		return nil, err
 	}
