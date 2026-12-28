@@ -273,14 +273,19 @@ func (c *Conn) readFrame() (final bool, opcode byte, payload []byte, err error) 
 }
 
 // WriteMessage writes a single data message as one unfragmented frame.
+//
+// An opcode other than TextMessage or BinaryMessage, or a payload
+// larger than the write limit, is a caller error: WriteMessage
+// returns an error and leaves the connection open (it sends no close
+// frame). Both checks run before the write lock is taken.
 func (c *Conn) WriteMessage(opcode MessageType, data []byte) error {
 	if opcode != TextMessage && opcode != BinaryMessage {
-		return c.protocolViolation("WriteMessage: invalid opcode")
+		return fmt.Errorf("websockets: WriteMessage: invalid message type %d", opcode)
+	}
+	if int64(len(data)) > c.maxWrite {
+		return errors.New("websockets: WriteMessage: message exceeds maximum size")
 	}
 	return c.withWrite(func() ([]byte, error) {
-		if int64(len(data)) > c.maxWrite {
-			return nil, c.protocolViolation("WriteMessage: message exceeds maximum size")
-		}
 		if c.client { // client->server frames must be masked (RFC 6455 §5.3)
 			return clientDataFrame(byte(opcode), data), nil
 		}
