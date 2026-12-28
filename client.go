@@ -7,6 +7,7 @@ package websockets
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
@@ -54,24 +55,69 @@ func Origin(origin string) Option {
 // opts share the package Option type with Upgrade: Subprotocols
 // offers the list to the server, while server-only options
 // (RequireSubprotocol) are documented no-ops on this path.
+//
+// timeout bounds the whole dial: TCP connect plus the opening
+// handshake. Zero or negative means no timeout.
 func ClientDial(rawURL string, timeout time.Duration, opts ...Option) (*Conn, error) {
+	ctx, cancel := timeoutContext(timeout)
+	defer cancel()
+	return DialContext(ctx, rawURL, opts...)
+}
+
+// timeoutContext returns a context bounded by timeout, or an
+// unbounded context when timeout is not positive.
+func timeoutContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeout(context.Background(), timeout)
+	}
+	return context.WithCancel(context.Background())
+}
+
+// DialContext connects to rawURL (ws:// or http://) and performs the
+// opening handshake, like ClientDial, but bounded by ctx instead of a
+// timeout. Canceling ctx or reaching its deadline aborts the TCP
+// dial and the handshake, and DialContext returns ctx.Err(). The
+// context governs only the dial and handshake; it does not affect
+// the returned connection afterwards.
+//
+// opts behave as in ClientDial.
+func DialContext(ctx context.Context, rawURL string, opts ...Option) (*Conn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	host := dialAddr(u, "80")
 	switch u.Scheme {
 	case "ws", "http":
 	case "wss", "https":
-		return nil, errors.New("websockets: ClientDial does not support TLS; use ClientDialTLS")
+		return nil, errors.New("websockets: DialContext does not support TLS; use DialTLSContext")
 	default:
 		return nil, ErrScheme
 	}
-	nc, err := net.DialTimeout("tcp", host, timeout)
+	nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", dialAddr(u, "80"))
 	if err != nil {
 		return nil, err
 	}
-	return handshakeWithTimeout(nc, u, timeout, opts...)
+	return handshakeContext(ctx, nc, u, opts...)
+}
+
+// handshakeContext runs ClientHandshake on nc, closing nc if ctx is
+// done first so a blocked handshake read or write returns promptly.
+func handshakeContext(ctx context.Context, nc net.Conn, u *url.URL, opts ...Option) (*Conn, error) {
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
+	c, err := ClientHandshake(nc, u, opts...)
+	if !stop() {
+		// The cancel callback ran (or is running): ctx ended.
+		if err == nil {
+			c.Close()
+		} else {
+			nc.Close()
+		}
+		return nil, ctx.Err()
+	}
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return c, err
 }
 
 // dialAddr returns the TCP address for u, adding the default port
@@ -84,30 +130,6 @@ func dialAddr(u *url.URL, defaultPort string) string {
 	return net.JoinHostPort(u.Hostname(), defaultPort)
 }
 
-// handshakeWithTimeout runs ClientHandshake with timeout applied as a
-// deadline on nc, so a peer that accepts the connection but never
-// completes the TLS or HTTP handshake cannot hang the dial. The
-// deadline is cleared before a successful return.
-func handshakeWithTimeout(nc net.Conn, u *url.URL, timeout time.Duration, opts ...Option) (*Conn, error) {
-	if timeout > 0 {
-		if err := nc.SetDeadline(time.Now().Add(timeout)); err != nil {
-			nc.Close()
-			return nil, err
-		}
-	}
-	c, err := ClientHandshake(nc, u, opts...)
-	if err != nil {
-		return nil, err
-	}
-	if timeout > 0 {
-		if err := nc.SetDeadline(time.Time{}); err != nil {
-			c.Close()
-			return nil, err
-		}
-	}
-	return c, nil
-}
-
 // ClientDialTLS connects to rawURL (wss://host/path or https://host/path)
 // and performs the opening handshake over TLS, returning the resulting
 // connection. The TLS session wraps the raw TCP connection before the
@@ -117,7 +139,22 @@ func handshakeWithTimeout(nc net.Conn, u *url.URL, timeout time.Duration, opts .
 // empty it defaults to the URL's host so virtual-host routing works.
 //
 // opts behave as in ClientDial (server-only options are no-ops).
+//
+// timeout bounds the whole dial: TCP connect, TLS handshake and
+// opening handshake. Zero or negative means no timeout.
 func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config, opts ...Option) (*Conn, error) {
+	ctx, cancel := timeoutContext(timeout)
+	defer cancel()
+	return DialTLSContext(ctx, rawURL, cfg, opts...)
+}
+
+// DialTLSContext connects to rawURL (wss:// or https://) over TLS and
+// performs the opening handshake, like ClientDialTLS, but bounded by
+// ctx as described for DialContext. Canceling ctx aborts the TCP
+// dial, the TLS handshake and the opening handshake.
+//
+// cfg and opts behave as in ClientDialTLS.
+func DialTLSContext(ctx context.Context, rawURL string, cfg *tls.Config, opts ...Option) (*Conn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
@@ -128,7 +165,7 @@ func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config, opts .
 		return nil, errors.New("websockets: ClientDialTLS requires a wss:// or https:// URL")
 	}
 	host := dialAddr(u, "443")
-	nc, err := net.DialTimeout("tcp", host, timeout)
+	nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", host)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +177,15 @@ func ClientDialTLS(rawURL string, timeout time.Duration, cfg *tls.Config, opts .
 		c2.ServerName = hostnameOnly(u.Host)
 		cfg = c2
 	}
-	return handshakeWithTimeout(tls.Client(nc, cfg), u, timeout, opts...)
+	tc := tls.Client(nc, cfg)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		nc.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	return handshakeContext(ctx, tc, u, opts...)
 }
 
 // hostnameOnly strips the port from a host:port authority.

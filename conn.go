@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -65,7 +66,9 @@ type Conn struct {
 	// successfully consumed in ReadMessage. Set via SetIdleRefresh; it
 	// lets a ponging-but-otherwise-silent peer prove liveness. The
 	// initial/per-data-message deadline policy stays with the caller.
-	idleRefresh time.Duration
+	// Stored as nanoseconds and accessed atomically so
+	// SetIdleRefresh may be called while a reader is running.
+	idleRefresh atomic.Int64
 
 	writeMu sync.Mutex // serializes frame writes and closed flag
 	closed  bool       // guarded by writeMu
@@ -91,7 +94,8 @@ func newConn(nc net.Conn, br *bufio.Reader, maxRead, maxWrite int64) *Conn {
 // SetIdleRefresh arms control-frame deadline refreshes: after a
 // successfully consumed ping or pong frame, the read deadline is
 // pushed to now+idleRefresh. Zero (the default) disables it.
-func (c *Conn) SetIdleRefresh(d time.Duration) { c.idleRefresh = d }
+// It may be called concurrently with reads and writes.
+func (c *Conn) SetIdleRefresh(d time.Duration) { c.idleRefresh.Store(int64(d)) }
 
 // LocalAddr returns the local network address.
 func (c *Conn) LocalAddr() net.Addr { return c.conn.LocalAddr() }
@@ -382,10 +386,11 @@ func (c *Conn) writeControl(opcode byte, payload []byte) error {
 // the deadline surface from the next read; there is nothing useful
 // to do here (a failed SetReadDeadline also implies connection woes).
 func (c *Conn) refreshIdle() {
-	if c.idleRefresh <= 0 {
+	d := time.Duration(c.idleRefresh.Load())
+	if d <= 0 {
 		return
 	}
-	_ = c.conn.SetReadDeadline(time.Now().Add(c.idleRefresh))
+	_ = c.conn.SetReadDeadline(time.Now().Add(d))
 }
 
 // CloseWithCode performs the closing handshake: sends a close frame

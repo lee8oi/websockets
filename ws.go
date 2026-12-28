@@ -111,12 +111,38 @@ type upgradeConfig struct {
 
 // MaxMessage sets the maximum message size in BOTH directions.
 // Non-positive values leave the defaults in place: 16 KiB reads /
-// 1 MiB writes (defaultMaxRead / defaultMaxMessage — the split
-// introduced by sweep B11).
+// 1 MiB writes on the server (defaultMaxRead / defaultMaxMessage),
+// and 1 MiB in both directions on the client dial paths.
 func MaxMessage(n int64) Option {
 	return func(c *upgradeConfig) {
 		if n > 0 {
 			c.maxRead, c.maxWrite = n, n
+		}
+	}
+}
+
+// MaxReadMessage sets the maximum size of an inbound message
+// (including reassembly across fragments), leaving the write limit
+// unchanged. Non-positive values leave the current value in place.
+// When combined with MaxMessage, the option applied last wins for
+// the direction it sets.
+func MaxReadMessage(n int64) Option {
+	return func(c *upgradeConfig) {
+		if n > 0 {
+			c.maxRead = n
+		}
+	}
+}
+
+// MaxWriteMessage sets the maximum size of an outbound message
+// written by WriteMessage, leaving the read limit unchanged.
+// Non-positive values leave the current value in place. When
+// combined with MaxMessage, the option applied last wins for the
+// direction it sets.
+func MaxWriteMessage(n int64) Option {
+	return func(c *upgradeConfig) {
+		if n > 0 {
+			c.maxWrite = n
 		}
 	}
 }
